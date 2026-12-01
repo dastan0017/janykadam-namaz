@@ -108,8 +108,8 @@ export function Marathons() {
               <button type="button" className="btn-secondary" onClick={() => set({ newM: null })}>
                 Отмена
               </button>
-              <button type="button" className="btn" onClick={createM} disabled={linkBad}>
-                {fromName ? 'Создать копию' : 'Создать черновик'}
+              <button type="button" className="btn" onClick={createM} disabled={linkBad || nm.busy}>
+                {nm.busy ? 'Создаём…' : fromName ? 'Создать копию' : 'Создать черновик'}
               </button>
             </div>
           </div>

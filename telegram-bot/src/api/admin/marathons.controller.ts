@@ -1,7 +1,7 @@
 import {
-  BadRequestException, Body, Controller, Delete, Get, Inject, NotFoundException, Param, Patch, Post, Put, Req,
+  BadRequestException, Body, ConflictException, Controller, Delete, Get, Inject, NotFoundException, Param, Patch, Post, Put, Req,
 } from '@nestjs/common';
-import { and, asc, eq, inArray, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, ne, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { DRIZZLE, type Db } from '../../db/drizzle.module';
 import {
@@ -27,11 +27,16 @@ const channelLink = z
   .refine((v) => parseChannelLink(v) !== null, 'Это не ссылка на канал. Нужна вида https://t.me/+AbCd… или https://t.me/имя_канала')
   .transform((v) => normalizeChannelLink(parseChannelLink(v)!));
 
+/** Именно существующая дата: «30 февраля» подходит под шаблон, но роняет запрос в базе. */
+const isoDate = z.iso.date('Неверная дата');
+
+const CODE_MAX = 32;
+
 const marathonBody = z.object({
-  code: z.string().regex(/^[a-z0-9_]{1,32}$/, 'Код: строчные латинские буквы, цифры и _'),
+  code: z.string().regex(new RegExp(`^[a-z0-9_]{1,${CODE_MAX}}$`), 'Код: строчные латинские буквы, цифры и _'),
   name: z.string().min(1),
-  startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-  endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  startDate: isoDate,
+  endDate: isoDate,
   defaultLang: z.enum(['kg', 'ru']).optional(),
   regOpen: z.boolean().optional(),
   // Каждый новый марафон — со своим каналом: без ссылки его не создать.
@@ -41,8 +46,8 @@ const marathonBody = z.object({
 /** Копия марафона: свои название, даты и обязательно свой канал. */
 const duplicateBody = z.object({
   name: z.string().min(1).optional(),
-  startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
-  endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  startDate: isoDate.optional(),
+  endDate: isoDate.optional(),
   channelLink,
 });
 
@@ -108,7 +113,7 @@ export class MarathonsController {
   async create(@Body() body: unknown, @Req() req: AuthedRequest) {
     const data = marathonBody.parse(body);
     await this.assertChannel(data.channelLink);
-    const [row] = await this.db.insert(marathons).values({ ...data, status: 'draft' }).returning();
+    const row = await this.insertWithFreeCode({ ...data, status: 'draft' });
     await this.auth.audit(req.admin ?? null, 'create', 'marathon', row.id, { code: row.code });
     // Бота могли добавить в канал ещё до создания марафона.
     await this.tryAutoLink(row.id);
@@ -130,6 +135,14 @@ export class MarathonsController {
       throw new BadRequestException('Канал уже подключён. Чтобы сменить его, сначала отвяжите текущий на странице «Канал отчётов»');
     }
     if (data.channelLink !== undefined && data.channelLink !== current.channelLink) await this.assertChannel(data.channelLink);
+    if (data.code !== undefined) {
+      const [taken] = await this.db
+        .select({ name: marathons.name })
+        .from(marathons)
+        .where(and(eq(marathons.code, data.code), ne(marathons.id, id)))
+        .limit(1);
+      if (taken) throw new ConflictException(`Код «${data.code}» уже занят марафоном «${taken.name}»`);
+    }
     const [row] = await this.db.update(marathons).set(data).where(eq(marathons.id, id)).returning();
     await this.auth.audit(req.admin ?? null, 'update', 'marathon', id, data as Record<string, unknown>);
     if (data.channelLink !== undefined) await this.tryAutoLink(id);
@@ -364,6 +377,26 @@ export class MarathonsController {
   }
 
   /* ───────── общее ───────── */
+
+  /**
+   * Код для ссылки панель выводит из названия и обрезает, поэтому у «… марафону 1»
+   * и «… марафону 2» он выходит одинаковым. Админ кода не видит и исправить его
+   * не может — занятый дополняем номером: `ramazan`, `ramazan_2`, `ramazan_3`.
+   */
+  private async insertWithFreeCode(values: typeof marathons.$inferInsert): Promise<typeof marathons.$inferSelect> {
+    for (let n = 1; n <= 100; n++) {
+      const suffix = n === 1 ? '' : `_${n}`;
+      const code = values.code.slice(0, CODE_MAX - suffix.length) + suffix;
+      // Проверку и вставку делает сам индекс: два запроса разом код не поделят.
+      const [row] = await this.db
+        .insert(marathons)
+        .values({ ...values, code })
+        .onConflictDoNothing({ target: marathons.code })
+        .returning();
+      if (row) return row;
+    }
+    throw new ConflictException('Марафонов с таким названием слишком много — измените название');
+  }
 
   private async find(id: string) {
     const [row] = await this.db.select().from(marathons).where(eq(marathons.id, id)).limit(1);
