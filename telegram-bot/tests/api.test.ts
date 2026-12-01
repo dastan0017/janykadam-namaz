@@ -323,6 +323,72 @@ describe('канал отчётов', () => {
     expect(st.json()).toMatchObject({ chatId: null, ready: false, counts: { total: 0 } });
   });
 
+  it('код занят — марафон создаётся с номером в коде, а не падает с 500', async () => {
+    const cookie = await login(ADMIN_TG, 'test_admin_jk');
+    const base = `${CODE}_${Date.now().toString(36).slice(-4)}`;
+    const create = async (code: string) => {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/marathons',
+        headers: { cookie },
+        payload: body({ code, channelLink: 'https://t.me/+SameCode12345' }),
+      });
+      expect(res.statusCode, res.body).toBe(201);
+      created.push(res.json().id);
+      return res.json().code as string;
+    };
+
+    expect(await create(base)).toBe(base);
+    expect(await create(base)).toBe(`${base}_2`);
+    expect(await create(base)).toBe(`${base}_3`);
+
+    // Код предельной длины: номер помещается в те же 32 символа.
+    const long = `${base}_`.padEnd(32, 'x');
+    expect(await create(long)).toBe(long);
+    expect(await create(long)).toBe(`${long.slice(0, 30)}_2`);
+
+    // Два запроса одновременно — оба проходят, коды разные.
+    const race = await Promise.all([create(`${base}_r`), create(`${base}_r`)]);
+    expect(race.sort()).toEqual([`${base}_r`, `${base}_r_2`]);
+  });
+
+  it('чужой код правкой не занять', async () => {
+    const cookie = await login(ADMIN_TG, 'test_admin_jk');
+    const make = async (code: string) => {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/marathons',
+        headers: { cookie },
+        payload: body({ code, channelLink: 'https://t.me/+PatchCode1234' }),
+      });
+      created.push(res.json().id);
+      return res.json() as { id: string; code: string };
+    };
+    const base = `${CODE}_p${Date.now().toString(36).slice(-4)}`;
+    const first = await make(`${base}_a`);
+    const second = await make(`${base}_b`);
+    const patch = (code: string) =>
+      app.inject({ method: 'PATCH', url: `/api/marathons/${second.id}`, headers: { cookie }, payload: { code } });
+
+    const taken = await patch(first.code);
+    expect(taken.statusCode).toBe(409);
+    expect(taken.json().message).toContain('уже занят');
+    // Свой собственный код — не конфликт.
+    expect((await patch(second.code)).statusCode).toBe(200);
+  });
+
+  it('несуществующая дата — понятная ошибка', async () => {
+    const cookie = await login(ADMIN_TG, 'test_admin_jk');
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/marathons',
+      headers: { cookie },
+      payload: body({ startDate: '2027-02-30', channelLink: 'https://t.me/+BadDate123456' }),
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().message).toBe('Неверная дата');
+  });
+
   it('копия марафона требует свой канал и не берёт чужой', async () => {
     const cookie = await login(ADMIN_TG, 'test_admin_jk');
     const src = await app.inject({

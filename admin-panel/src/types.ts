@@ -319,6 +319,8 @@ export interface NewMarathonState {
   touched?: boolean;
   /** Последняя проверка ссылки: группа или мёртвая ссылка не дадут создать марафон. */
   linkCheck?: LinkCheck | null;
+  /** Запрос на создание ушёл: второй щелчок не должен создать второй черновик. */
+  busy?: boolean;
   err: string;
 }
 

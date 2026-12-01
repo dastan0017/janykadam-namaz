@@ -98,6 +98,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   stateRef.current = state;
   // Экран и марафон, для которых данные уже обновлены.
   const refreshedKey = useRef<string | null>(null);
+  // Создание марафона в пути. Не состояние: второй щелчок приходит раньше перерисовки.
+  const creating = useRef(false);
 
   const set = useCallback((patch: Patch | Updater) => {
     setState((s) => ({ ...s, ...(typeof patch === 'function' ? patch(s) : patch) }));
@@ -612,7 +614,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
       createM: () => {
         const nm = state.newM;
-        if (!nm) return;
+        if (!nm || creating.current) return;
         const name = nm.name.trim();
         // Группа или отозванная ссылка: сервер всё равно откажет, скажем сразу.
         const linkErr = channelLinkError(nm.channelLink) || (nm.linkCheck && !nm.linkCheck.ok ? nm.linkCheck.message : '');
@@ -624,17 +626,28 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         const src = nm.fromId ? state.marathons.find((m) => m.id === nm.fromId) : undefined;
         const dd = nm.fromId ? state.data[nm.fromId] : undefined;
 
+        creating.current = true;
+        set({ newM: { ...nm, busy: true, err: '' } });
         void (async () => {
+          let created;
           try {
-            const created = src
+            created = src
               ? await api.duplicateMarathon(src.id, { name, startDate: nm.start, endDate: nm.end, channelLink })
               : await api.createMarathon({
+                  // Занятый код бэкенд сам дополнит номером.
                   code: slugify(name),
                   name,
                   startDate: nm.start || localDate('Asia/Bishkek'),
                   endDate: nm.end || localDate('Asia/Bishkek'),
                   channelLink,
                 });
+          } catch (err) {
+            set((s) => ({ newM: s.newM ? { ...s.newM, busy: false, err: errorText(err) } : null }));
+            return;
+          } finally {
+            creating.current = false;
+          }
+          try {
             await reloadGlobal();
             await reloadMarathon(created.id);
             // Сразу на страницу канала: без бота в канале марафон не запустить.
@@ -649,7 +662,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
               toast(`Черновик «${created.name}» создан. Теперь добавьте бота в канал — шаги на этой странице.`);
             }
           } catch (err) {
-            set((s) => ({ newM: s.newM ? { ...s.newM, err: errorText(err) } : null }));
+            // Марафон уже создан: форму закрываем, иначе повтор создаст второй такой же.
+            set({ newM: null });
+            toast(`Черновик «${created.name}» создан, но список не обновился: ${errorText(err)}. Обновите страницу.`);
           }
         })();
       },
